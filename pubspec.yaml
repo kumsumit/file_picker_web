@@ -27,7 +27,7 @@ dependencies:
     sdk: flutter
   flutter_web_plugins:
     sdk: flutter
-  file_picker_platform_interface: 
+  file_picker_platform_interface:
     git: https://github.com/kumsumit/file_picker_platform_interface.git
   cross_file: ^0.3.5+4
   meta: ^1.19.0
