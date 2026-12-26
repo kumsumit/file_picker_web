@@ -1,3 +1,11 @@
+## Unreleased
+
+- **BREAKING CHANGE**: `PlatformFile.xFile` now returns a `cross_file` 0.4 `XFile`, whose API differs from 0.3.
+- **BREAKING CHANGE**: Requires Flutter 3.50 and Dart 3.14 or newer.
+- `xFile` of a picked file is backed by the browser's `File`, so it reports its name and last modified date. Its `uri` is a separate `blob:` URL from `PlatformFile.uri`.
+- A `WebPlatformFile` created from a URL alone, without `blob` or `bytes`, has no `xFile.name()`. Use `PlatformFile.name`.
+- Added a `blob` parameter to the `WebPlatformFile` constructor.
+
 ## 4.4.0
 
 - Fixed a picked file being lost, with an empty result, when the browser delivered it more than 500 ms after the window had the focus again. A cancellation is now only taken from the `cancel` event of the file input, so it no longer depends on timing and is reported at once. [#2359](https://github.com/vicajilau/flutter_file_picker/issues/2359)
