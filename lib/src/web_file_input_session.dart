@@ -15,8 +15,10 @@ typedef ProcessFilesCallback = Future<List<PlatformFile>> Function(
 
 /// Internal helper class managing the life cycle of an HTML file input session on the web.
 ///
-/// Encapsulates DOM element creation, event listening (`change`, `cancel`, `focus`),
-/// cancel timeout handling, and conversion of selected files.
+/// Encapsulates DOM element creation, event listening (`change` and `cancel`),
+/// and conversion of selected files.
+///
+/// Don't guess a cancellation from the window focus: `change` can come late.
 @internal
 class WebFileInputSession {
   /// Creates a new [WebFileInputSession] instance.
@@ -50,6 +52,18 @@ class WebFileInputSession {
   final Completer<List<PlatformFile>?> _completer = Completer();
   bool _eventTriggered = false;
 
+  // Kept attached to [target] (and referenced here) for the whole session.
+  // WebKit does not deliver the `change` event to a file input that is not in
+  // the document, which left the returned future hanging on Safari.
+  HTMLInputElement? _input;
+
+  // Cached once and reused for both addEventListener and removeEventListener.
+  // Function.toJS creates a new JS function object on every call, so passing
+  // freshly-created ones to removeEventListener would never actually match
+  // the listener added earlier, silently leaving it attached forever.
+  late final JSFunction _onFileSelectionListener = _onFileSelection.toJS;
+  late final JSFunction _onCancelListener = _onCancel.toJS;
+
   /// Starts the file picker input interaction and returns a list of picked files or `null`.
   Future<List<PlatformFile>?> start() async {
     final uploadInput = HTMLInputElement()
@@ -61,19 +75,21 @@ class WebFileInputSession {
 
     onFileLoading?.call(FilePickerStatus.picking);
 
-    uploadInput.addEventListener('change', _onFileSelection.toJS);
-    uploadInput.addEventListener('cancel', _onCancel.toJS);
+    uploadInput.addEventListener('change', _onFileSelectionListener);
+    uploadInput.addEventListener('cancel', _onCancelListener);
 
-    if (webOptions.cancelUploadOnWindowBlur) {
-      window.addEventListener('focus', _onCancel.toJS);
-    }
-
+    _input = uploadInput;
     _clearTargetChildren();
-    target.children.add(uploadInput);
+    target.appendChild(uploadInput);
     uploadInput.click();
-    _clearTargetChildren();
 
     return _completer.future;
+  }
+
+  /// Completes a picker superseded by a newer request without a browser event.
+  void cancel() {
+    _eventTriggered = true;
+    _finish(null);
   }
 
   void _onFileSelection(Event e) async {
@@ -82,41 +98,65 @@ class WebFileInputSession {
 
     final targetInput = e.target as HTMLInputElement?;
     _cleanupListeners(targetInput);
-
-    final files = targetInput?.files;
-    if (files == null) {
-      if (!_completer.isCompleted) {
-        _completer.complete(null);
-      }
-      return;
-    }
-
-    final pickedFiles = await processFiles(files, webOptions);
-
-    onFileLoading?.call(FilePickerStatus.done);
-    if (!_completer.isCompleted) {
-      _completer.complete(pickedFiles);
-    }
+    await _complete(targetInput?.files);
   }
 
   void _onCancel(Event _) {
-    _cleanupListeners(null);
+    if (_eventTriggered) return;
+    _eventTriggered = true;
+    _finish(null);
+  }
 
-    Future.delayed(const Duration(milliseconds: 500)).then((_) {
-      if (!_eventTriggered) {
-        _eventTriggered = true;
-        if (!_completer.isCompleted) {
-          _completer.complete(null);
-        }
-      }
-    });
+  Future<void> _complete(FileList? files) async {
+    _removeInput();
+    if (_completer.isCompleted) return;
+
+    if (files == null) {
+      _finish(null);
+      return;
+    }
+
+    final List<PlatformFile> pickedFiles;
+    try {
+      pickedFiles = await processFiles(files, webOptions);
+    } catch (error, stackTrace) {
+      // Without this the error escapes the event listener uncaught and the
+      // returned future never completes.
+      _finish(null, error: error, stackTrace: stackTrace);
+      return;
+    }
+
+    _finish(pickedFiles);
+  }
+
+  void _finish(
+    List<PlatformFile>? files, {
+    Object? error,
+    StackTrace? stackTrace,
+  }) {
+    if (_completer.isCompleted) return;
+    _cleanupListeners(_input);
+    _removeInput();
+    if (error == null) {
+      _completer.complete(files);
+    } else {
+      _completer.completeError(error, stackTrace);
+    }
+    onFileLoading?.call(FilePickerStatus.done);
+  }
+
+  void _removeInput() {
+    final input = _input;
+    _input = null;
+    if (input != null && input.parentNode == target) {
+      target.removeChild(input);
+    }
   }
 
   void _cleanupListeners(HTMLInputElement? input) {
-    window.removeEventListener('focus', _onCancel.toJS);
     if (input != null) {
-      input.removeEventListener('change', _onFileSelection.toJS);
-      input.removeEventListener('cancel', _onCancel.toJS);
+      input.removeEventListener('change', _onFileSelectionListener);
+      input.removeEventListener('cancel', _onCancelListener);
     }
   }
 

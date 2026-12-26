@@ -8,6 +8,10 @@ import 'package:path/path.dart' as p;
 import 'package:web/web.dart';
 
 import 'file_picker_web_options.dart';
+import 'indexed_task_runner.dart';
+import 'platform_file_web_fetch.dart';
+import 'preload_policy.dart';
+import 'save_file_dialog.dart';
 import 'web_file_input_session.dart';
 import 'web_platform_file.dart';
 
@@ -18,9 +22,9 @@ import 'web_platform_file.dart';
 /// in browser environments.
 class FilePickerWeb extends FilePickerPlatform {
   static const String _kFilePickerInputsDomId = '__file_picker_web-file-input';
-  static const int _readStreamChunkSize = 1000 * 1000; // 1 MB
 
   late Element _target;
+  WebFileInputSession? _activeSession;
 
   FilePickerWeb._() {
     _target = _ensureInitialized(_kFilePickerInputsDomId);
@@ -39,7 +43,7 @@ class FilePickerWeb extends FilePickerPlatform {
         'flt-file-picker-inputs',
       )..id = id;
 
-      document.querySelector('body')!.children.add(targetElement);
+      document.body!.appendChild(targetElement);
       target = targetElement;
     }
     return target;
@@ -69,6 +73,7 @@ class FilePickerWeb extends FilePickerPlatform {
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
     AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -92,6 +97,7 @@ class FilePickerWeb extends FilePickerPlatform {
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
     AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
@@ -124,6 +130,7 @@ class FilePickerWeb extends FilePickerPlatform {
         ? webOptions
         : const FilePickerWebOptions();
 
+    final previous = _activeSession;
     final session = WebFileInputSession(
       target: _target,
       accept: _fileType(type, allowedExtensions),
@@ -133,42 +140,52 @@ class FilePickerWeb extends FilePickerPlatform {
       processFiles: _processSelectedFiles,
     );
 
-    final List<PlatformFile>? files = await session.start();
-    return files ?? <PlatformFile>[];
+    _activeSession = session;
+    try {
+      previous?.cancel();
+      if (!identical(_activeSession, session)) return [];
+      final List<PlatformFile>? files = await session.start();
+      return files ?? <PlatformFile>[];
+    } finally {
+      if (identical(_activeSession, session)) _activeSession = null;
+    }
   }
 
   /// Processes the selected [FileList] according to [webOptions] and returns
   /// a list of [PlatformFile] instances.
+  ///
+  /// Reads files one at a time when [FilePickerWebOptions.readSequential] is
+  /// `true`, or concurrently otherwise; either way the result preserves the
+  /// original selection order.
   Future<List<PlatformFile>> _processSelectedFiles(
     FileList files,
     FilePickerWebOptions webOptions,
   ) async {
-    final List<PlatformFile> pickedFiles = [];
-
-    for (int i = 0; i < files.length; i++) {
-      final file = files.item(i);
-      if (file == null) continue;
+    Future<PlatformFile?> processFileAt(int index) async {
+      final file = files.item(index);
+      if (file == null) return null;
 
       if (webOptions.withReadStream) {
-        pickedFiles.add(
-          _createWebPlatformFile(
-            file: file,
-            readStream: _openFileReadStream(file),
-          ),
+        return _createWebPlatformFile(
+          file: file,
+          readStream: streamBlobInChunks(file),
         );
-        continue;
       }
 
-      if (!webOptions.withData) {
-        pickedFiles.add(_createWebPlatformFile(file: file));
-        continue;
+      if (!shouldPreloadBytes(file.size, withData: webOptions.withData)) {
+        return _createWebPlatformFile(file: file);
       }
 
       final bytes = await _readSingleFileBytes(file);
-      pickedFiles.add(_createWebPlatformFile(file: file, bytes: bytes));
+      return _createWebPlatformFile(file: file, bytes: bytes);
     }
 
-    return pickedFiles;
+    final results = await runIndexedTasks(
+      files.length,
+      processFileAt,
+      sequential: webOptions.readSequential,
+    );
+    return results.whereType<PlatformFile>().toList();
   }
 
   /// Reads an HTML [File] content into a [Uint8List] using [FileReader].
@@ -200,40 +217,36 @@ class FilePickerWeb extends FilePickerPlatform {
   }
 
   /// Creates a [WebPlatformFile] from an HTML [File], resolving its `blob:` URI.
+  ///
+  /// The URI always points at the picked [file] itself, which avoids creating a copy.
   WebPlatformFile _createWebPlatformFile({
     required File file,
     Uint8List? bytes,
-    String? path,
     Stream<Uint8List>? readStream,
   }) {
-    String? blobUrl = path;
-
-    if ((blobUrl == null || blobUrl.isEmpty) && bytes == null) {
-      try {
-        blobUrl = URL.createObjectURL(file);
-      } catch (_) {
-        blobUrl = null;
-      }
-    } else if (bytes != null && bytes.isNotEmpty) {
-      final blob = Blob([bytes.toJS].toJS, BlobPropertyBag(type: file.type));
-      blobUrl = URL.createObjectURL(blob);
-    }
-
-    final uri = Uri.parse(blobUrl ?? '');
-
     return WebPlatformFile(
       name: file.name,
-      uri: uri,
+      uri: Uri.parse(URL.createObjectURL(file)),
       bytesLength: bytes != null ? bytes.length : file.size,
       bytes: bytes,
       readStream: readStream,
+      blob: file,
     );
   }
 
-  /// Triggers a browser download to save a file with the given [fileName],
-  /// [bytes], and [mimeType].
+  /// Saves [bytes] as [fileName] with the given [mimeType].
   ///
-  /// Returns a `blob:` [Uri] pointing to the generated download object.
+  /// By default it triggers a browser download and returns `null`. With
+  /// `FilePickerWebOptions(saveMode: WebSaveFileMode.dialog)` it opens the
+  /// browser's save dialog instead, and returns a [Uri] whose path is the
+  /// file name the user chose, since browsers do not expose the folder, or
+  /// `null` if the user cancelled. That [Uri] has no scheme, so it is not a
+  /// valid file system or network location (no `file`, `http(s)`, `data` or
+  /// `blob` [Uri]) and cannot be used to read the file back.
+  ///
+  /// Throws an [UnsupportedError] if the browser does not support the dialog,
+  /// see [supportsShowSaveFileDialog]. Falls back to the download if the
+  /// browser refuses to open it, typically without a recent user gesture.
   @override
   Future<Uri?> saveFile({
     required String fileName,
@@ -241,17 +254,13 @@ class FilePickerWeb extends FilePickerPlatform {
     required String mimeType,
     String? dialogTitle,
     String? initialDirectory,
+    List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async {
-    if (bytes.isEmpty) {
-      throw ArgumentError(
-        'The bytes are required when saving a file on the web.',
-      );
-    }
-
     if (fileName.isEmpty) {
       throw ArgumentError(
         'A file name is required when saving a file on the web.',
@@ -262,6 +271,19 @@ class FilePickerWeb extends FilePickerPlatform {
       throw ArgumentError(
         'The file name should include a valid file extension.',
       );
+    }
+
+    if (webOptions is FilePickerWebOptions &&
+        webOptions.saveMode == WebSaveFileMode.dialog) {
+      final dialog = await saveWithDialog(
+        fileName: fileName,
+        bytes: bytes,
+        mimeType: mimeType,
+      );
+      if (dialog.shown) {
+        final name = dialog.name;
+        return name == null ? null : Uri(path: name);
+      }
     }
 
     final blob = Blob([bytes.toJS].toJS, BlobPropertyBag(type: mimeType));
@@ -285,41 +307,11 @@ class FilePickerWeb extends FilePickerPlatform {
       FileType.audio => 'audio/*',
       FileType.image => 'image/*',
       FileType.video => 'video/*',
-      FileType.media => 'video/*|image/*',
+      FileType.media => 'video/*,image/*',
       FileType.custom => allowedExtensions!.fold(
         '',
         (prev, next) => '${prev.isEmpty ? '' : '$prev,'} .$next',
       ),
     };
-  }
-
-  /// Opens a chunked byte stream reader for a web [File].
-  Stream<Uint8List> _openFileReadStream(File file) async* {
-    final reader = FileReader();
-
-    int start = 0;
-    while (start < file.size) {
-      final end = start + _readStreamChunkSize > file.size
-          ? file.size
-          : start + _readStreamChunkSize;
-      final blob = file.slice(start, end);
-      reader.readAsArrayBuffer(blob);
-      await EventStreamProviders.loadEvent.forTarget(reader).first;
-      final JSAny? readerResult = reader.result;
-      if (readerResult == null) {
-        continue;
-      }
-
-      if (readerResult.isA<JSArrayBuffer>()) {
-        yield (readerResult as JSArrayBuffer).toDart.asUint8List();
-        start += _readStreamChunkSize;
-        continue;
-      }
-
-      if (readerResult.isA<JSArray>()) {
-        yield Uint8List.fromList((readerResult as JSArray).toDart.cast<int>());
-        start += _readStreamChunkSize;
-      }
-    }
   }
 }

@@ -4,7 +4,9 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cross_file/cross_file.dart';
+import 'package:cross_file_web/cross_file_web.dart';
 import 'package:file_picker_platform_interface/file_picker_platform_interface.dart';
+import 'package:web/web.dart' show Blob;
 
 import 'platform_file_web_fetch.dart';
 
@@ -17,7 +19,8 @@ base class WebPlatformFile extends PlatformFile {
   /// Creates a new [WebPlatformFile] instance.
   ///
   /// Requires a file [name] and [uri]. Optional parameters include preloaded
-  /// [bytes], a custom [readStream], file size in [bytesLength], or an underlying [xFile].
+  /// [bytes], a custom [readStream], file size in [bytesLength], the picked [blob], or an
+  /// underlying [xFile].
   WebPlatformFile({
     required this.name,
     required this.uri,
@@ -25,7 +28,9 @@ base class WebPlatformFile extends PlatformFile {
     int? bytesLength,
     Uint8List? bytes,
     Stream<Uint8List>? readStream,
-  }) : _xFile = xFile,
+    Blob? blob,
+  }) : _providedXFile = xFile,
+       _blob = blob,
        _bytesLength = bytesLength,
        _bytes = bytes,
        _readStream = readStream {
@@ -45,30 +50,52 @@ base class WebPlatformFile extends PlatformFile {
   @override
   String? get path => null;
 
-  final XFile? _xFile;
+  final XFile? _providedXFile;
+  final Blob? _blob;
   final int? _bytesLength;
   final Uint8List? _bytes;
   final Stream<Uint8List>? _readStream;
 
   /// Returns an [XFile] instance representing this web file.
+  ///
+  /// For a picked file it is backed by the browser's `File`, so
+  /// [XFile.name] and [XFile.lastModified] report what the browser knows.
   @override
-  XFile get xFile {
-    final file = _xFile;
-    if (file != null) return file;
-    return XFile(uri.toString(), name: name, bytes: _bytes);
+  late final XFile xFile = _providedXFile ?? _createXFile();
+
+  XFile _createXFile() {
+    final blob = _blob;
+    final bytes = _bytes;
+    if (blob != null) {
+      return ScopedStorageXFile.fromCreationParams(
+        WebScopedStorageXFileCreationParams.fromBlob(blob),
+      );
+    }
+    if (bytes != null) {
+      return ScopedStorageXFile.fromCreationParams(
+        WebScopedStorageXFileCreationParams.fromBytes(bytes, fileName: name),
+      );
+    }
+    return XFile.scopedStorage(uri: uri.toString());
+  }
+
+  /// The browser's `File.size`, or the loaded bytes' length.
+  @override
+  int? lengthSync() {
+    return _bytesLength ?? _bytes?.length;
   }
 
   /// Asynchronously calculates and returns the size of the file in bytes.
   @override
-  Future<int> length() async {
+  Future<int?> length() async {
     final len = _bytesLength;
-    if (len != null && len > 0) return len;
+    if (len != null) return len;
     final bytes = _bytes;
     if (bytes != null) return bytes.length;
     try {
       return await xFile.length();
     } catch (_) {
-      return 0;
+      return null;
     }
   }
 
@@ -88,7 +115,13 @@ base class WebPlatformFile extends PlatformFile {
     return xFile.readAsBytes();
   }
 
+  /// The size of the chunks emitted by [readAsByteStream].
+  static const int streamChunkSize = webStreamChunkSize;
+
   /// Asynchronously opens a stream to read the file content in chunks.
+  ///
+  /// Every chunk is [streamChunkSize] bytes long except the last one, which
+  /// may be shorter, so consumers can rely on evenly sized buffers.
   @override
   Stream<Uint8List> readAsByteStream() async* {
     final readStream = _readStream;
